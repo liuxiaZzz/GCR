@@ -810,28 +810,283 @@ mypip(){
 # 3. cenv - Create new environments
 # 4. denv - Delete an installed environment
 
+# mamba-aware env management is opt-in at install time. Without the flag,
+# the legacy conda-only workflow remains unchanged for compatibility.
+_gcr_use_mamba_env() {
+    [[ "${GCR_USE_MAMBA_ENV:-false}" == "true" ]]
+}
+
+_gcr_conda_base() {
+    conda info --base 2>/dev/null
+}
+
+_gcr_env_pkg_mgr() {
+    if command -v mamba >/dev/null 2>&1; then
+        echo "mamba"
+    else
+        echo "conda"
+    fi
+}
+
+_gcr_env_entries() {
+    local base_prefix conda_env_list line is_active entry first_field remainder
+    local env_name location target env_state env_dir candidate_path
+    local raw_entries=""
+
+    base_prefix=$(_gcr_conda_base)
+    conda_env_list=$(conda env list 2>/dev/null | tail -n +3)
+
+    while IFS= read -r line; do
+        [[ -z "$line" || "$line" == \#* ]] && continue
+
+        is_active=0
+        entry="$line"
+        if [[ "$line" == *"*"* ]]; then
+            is_active=1
+            entry="${line/\*/ }"
+        fi
+
+        entry=$(echo "$entry" | xargs)
+        first_field=$(echo "$entry" | awk '{print $1}')
+        remainder=$(echo "$entry" | cut -d' ' -f2-)
+
+        if [[ "$first_field" == /* ]]; then
+            location="$first_field"
+            env_name="${first_field##*/}"
+            target="$first_field"
+        else
+            env_name="$first_field"
+            location="$remainder"
+            target="$location"
+            if [ -n "$base_prefix" ] && [ "$env_name" = "base" ]; then
+                target="$base_prefix"
+            fi
+        fi
+
+        env_state="inactive"
+        if [ "$is_active" -eq 1 ]; then
+            env_state="active"
+        fi
+
+        raw_entries+="${env_name}|${location}|${target}|${env_state}"$'\n'
+    done <<< "$conda_env_list"
+
+    for env_dir in \
+        "$HOME/.local/share/mamba/envs" \
+        "$HOME/micromamba/envs" \
+        "$HOME/miniconda3/envs" \
+        "$HOME/anaconda3/envs" \
+        "$HOME/miniforge3/envs" \
+        "$HOME/mambaforge/envs"; do
+        [ -d "$env_dir" ] || continue
+        while IFS= read -r candidate_path; do
+            [ -d "$candidate_path/conda-meta" ] || continue
+            env_name="${candidate_path##*/}"
+            env_state="inactive"
+            if [ "${CONDA_PREFIX:-}" = "$candidate_path" ]; then
+                env_state="active"
+            fi
+            raw_entries+="${env_name}|${candidate_path}|${candidate_path}|${env_state}"$'\n'
+        done < <(find "$env_dir" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
+    done
+
+    if [ -n "$base_prefix" ]; then
+        env_state="inactive"
+        if [ "${CONDA_PREFIX:-}" = "$base_prefix" ]; then
+            env_state="active"
+        fi
+        raw_entries+="base|${base_prefix}|${base_prefix}|${env_state}"$'\n'
+    fi
+
+    printf '%s' "$raw_entries" | awk -F'|' '
+        NF < 4 { next }
+        {
+            key = $2
+            if (!(key in seen) || $4 == "active") {
+                seen[key] = 1
+                env_name[key] = $1
+                location[key] = $2
+                target[key] = $3
+                state[key] = $4
+            }
+        }
+        END {
+            for (key in seen) {
+                print env_name[key] "|" location[key] "|" target[key] "|" state[key]
+            }
+        }
+    ' | sort -t'|' -k1,1 -k2,2
+}
+
+_gcr_env_resolve_target() {
+    local env_name="$1"
+    local entry_name entry_location entry_target entry_state
+
+    [ -n "$env_name" ] || return 1
+
+    while IFS='|' read -r entry_name entry_location entry_target entry_state; do
+        if [ "$entry_name" = "$env_name" ] || [ "$entry_location" = "$env_name" ]; then
+            printf '%s\n' "$entry_target"
+            return 0
+        fi
+    done < <(_gcr_env_entries)
+
+    return 1
+}
+
+_gcr_env_name_exists() {
+    local env_name="$1"
+    local entry_name entry_location entry_target entry_state
+
+    [ -n "$env_name" ] || return 1
+
+    while IFS='|' read -r entry_name entry_location entry_target entry_state; do
+        if [ "$entry_name" = "$env_name" ]; then
+            return 0
+        fi
+    done < <(_gcr_env_entries)
+
+    return 1
+}
+
+_gcr_env_install_kernel() {
+    local env_target="$1"
+    local kernel_name="$2"
+
+    if [[ "$env_target" == /* ]]; then
+        conda run -p "$env_target" python -m ipykernel install --user --name "$kernel_name" --display-name "$kernel_name"
+    else
+        conda run -n "$env_target" python -m ipykernel install --user --name "$kernel_name" --display-name "$kernel_name"
+    fi
+}
+
 # conda activate
 env() {
+    if ! _gcr_use_mamba_env; then
+        if [ -z "$1" ]; then
+            print_section "Conda Environments" "cyan"
+            conda_env_list=$(conda env list | tail -n +3)
+            if [ -z "$conda_env_list" ]; then
+                print_warning "No conda environments found"
+                return 1
+            fi
+
+            terminal_width=$(tput cols)
+            env_name_width=$((terminal_width * 30 / 100))
+            location_width=$((terminal_width * 60 / 100))
+
+            printf "  "
+            print_text "cyan" "$(printf "%-*s" "$env_name_width" "Environment")" "false"
+            print_text "green" "$(printf "%-*s" "$location_width" "Location")" "false"
+            print_text "yellow" "Status" "false"
+            printf "\n"
+
+            printf "  "
+            for ((i = 0; i < terminal_width - 4; i++)); do
+                printf "─"
+            done
+            printf "\n"
+
+            echo "$conda_env_list" | while IFS= read -r line; do
+                [[ -z "$line" || "$line" == \#* ]] && continue
+
+                if [[ "$line" == *"*"* ]]; then
+                    env_name=$(echo "$line" | awk '{print $1}')
+                    location=$(echo "$line" | awk '{for(i=3;i<=NF;i++) printf "%s ", $i; print ""}' | sed 's/ *$//')
+                    printf "  "
+                    print_text "cyan" "$(printf "%-*s" "$env_name_width" "$env_name")" "false"
+                    print_text "white" "$(printf "%-*s" "$location_width" "$location")" "false"
+                    print_text "green" "● Active" "false"
+                    printf "\n"
+                else
+                    env_name=$(echo "$line" | awk '{print $1}')
+                    location=$(echo "$line" | awk '{for(i=2;i<=NF;i++) printf "%s ", $i; print ""}' | sed 's/ *$//')
+                    printf "  "
+                    print_text "white" "$(printf "%-*s" "$env_name_width" "$env_name")" "false"
+                    print_text "white" "$(printf "%-*s" "$location_width" "$location")" "false"
+                    print_text "white" "○" "false"
+                    printf "\n"
+                fi
+            done
+
+            printf "\n"
+            print_line "cyan" $(tput cols)
+            printf "\n"
+
+            condaenvs=$(echo "$conda_env_list" | grep -v '^#' | grep -v '^$' | awk '{print $1}')
+            if [[ "$SHELL" == *"zsh" ]]; then
+                envs_array=("${(f)condaenvs}")
+            elif [[ "$SHELL" == *"bash" ]]; then
+                IFS=$'\n' read -r -d '' -a envs_array <<< "$condaenvs"
+            else
+                print_error "Invalid shell type: $SHELL"
+                return 1
+            fi
+
+            print_text "cyan" "Select environment to activate:" "false"
+            printf "\n\n"
+
+            local count=1
+            for env_item in "${envs_array[@]}"; do
+                printf "  "
+                print_text "yellow" "[$count]" "false"
+                printf " "
+                print_text "white" "$env_item" "false"
+                printf "\n"
+                ((count++))
+            done
+
+            printf "  "
+            print_text "yellow" "[$count]" "false"
+            printf " "
+            print_text "red" "deactivate" "false"
+            printf "\n\n"
+
+            print_prompt "Your choice" ""
+            read choice
+            if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
+                print_error "Please enter a valid number"
+                return 1
+            fi
+
+            if [ "$choice" = "$count" ]; then
+                print_info "Deactivating conda environment..."
+                conda deactivate
+                print_success "Environment deactivated"
+            elif [ "$choice" -ge 1 ] && [ "$choice" -lt "$count" ]; then
+                if [[ "$SHELL" == *"zsh" ]]; then
+                    selected_env="${envs_array[$choice]}"
+                else
+                    selected_env="${envs_array[$((choice - 1))]}"
+                fi
+                print_info "Activating environment: $selected_env"
+                conda activate "$selected_env"
+                print_success "Environment activated: $selected_env"
+            else
+                print_error "Invalid choice. Please enter a number between 1 and $count"
+            fi
+        else
+            conda activate "$1"
+        fi
+        return 0
+    fi
+
     if [ -z "$1" ]; then
+        local entries terminal_width env_name_width location_width
+        local env_name location target env_state
+        local -a env_labels env_targets
+
         print_section "Conda Environments" "cyan"
-
-        # 获取conda环境列表
-        conda_env_list=$(conda env list | tail -n +3)
-
-        # 如果没有环境
-        if [ -z "$conda_env_list" ]; then
+        entries=$(_gcr_env_entries)
+        if [ -z "$entries" ]; then
             print_warning "No conda environments found"
             return 1
         fi
 
-        # 获取终端宽度
         terminal_width=$(tput cols)
-
-        # 计算合适的列宽
         env_name_width=$((terminal_width * 30 / 100))
         location_width=$((terminal_width * 60 / 100))
 
-        # 打印表头
         printf "  "
         print_text "cyan" "$(printf "%-*s" "$env_name_width" "Environment")" "false"
         print_text "green" "$(printf "%-*s" "$location_width" "Location")" "false"
@@ -844,57 +1099,31 @@ env() {
         done
         printf "\n"
 
-        # 打印conda环境列表
-        echo "$conda_env_list" | while IFS= read -r line; do
-            # 跳过空行和注释
-            [[ -z "$line" || "$line" == \#* ]] && continue
-
-            if [[ "$line" == *"*"* ]]; then
-                # 当前激活的环境 - 格式: name  *  path
-                env_name=$(echo "$line" | awk '{print $1}')
-                location=$(echo "$line" | awk '{for(i=3;i<=NF;i++) printf "%s ", $i; print ""}' | sed 's/ *$//')
-
-                printf "  "
+        while IFS='|' read -r env_name location target env_state; do
+            env_labels+=("$env_name")
+            env_targets+=("$target")
+            printf "  "
+            if [[ "$env_state" == "active" ]]; then
                 print_text "cyan" "$(printf "%-*s" "$env_name_width" "$env_name")" "false"
                 print_text "white" "$(printf "%-*s" "$location_width" "$location")" "false"
                 print_text "green" "● Active" "false"
-                printf "\n"
             else
-                # 非激活环境 - 格式: name  path
-                env_name=$(echo "$line" | awk '{print $1}')
-                location=$(echo "$line" | awk '{for(i=2;i<=NF;i++) printf "%s ", $i; print ""}' | sed 's/ *$//')
-
-                printf "  "
                 print_text "white" "$(printf "%-*s" "$env_name_width" "$env_name")" "false"
                 print_text "white" "$(printf "%-*s" "$location_width" "$location")" "false"
                 print_text "white" "○" "false"
-                printf "\n"
             fi
-        done
+            printf "\n"
+        done <<< "$entries"
 
         printf "\n"
         print_line "cyan" $(tput cols)
         printf "\n"
 
-        # 提取环境名称列表（排除空行和注释）
-        condaenvs=$(echo "$conda_env_list" | grep -v '^#' | grep -v '^$' | awk '{print $1}')
-
-        # 根据shell类型生成环境数组
-        if [[ "$SHELL" == *"zsh" ]]; then
-            envs_array=("${(f)condaenvs}")
-        elif [[ "$SHELL" == *"bash" ]]; then
-            IFS=$'\n' read -r -d '' -a envs_array <<< "$condaenvs"
-        else
-            print_error "Invalid shell type: $SHELL"
-            return 1
-        fi
-
-        # 创建选择菜单
         print_text "cyan" "Select environment to activate:" "false"
         printf "\n\n"
 
         local count=1
-        for env_item in "${envs_array[@]}"; do
+        for env_item in "${env_labels[@]}"; do
             printf "  "
             print_text "yellow" "[$count]" "false"
             printf " "
@@ -911,8 +1140,6 @@ env() {
 
         print_prompt "Your choice" ""
         read choice
-
-        # 验证输入是否为数字
         if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
             print_error "Please enter a valid number"
             return 1
@@ -923,65 +1150,232 @@ env() {
             conda deactivate
             print_success "Environment deactivated"
         elif [ "$choice" -ge 1 ] && [ "$choice" -lt "$count" ]; then
-            # 根据shell类型获取正确的数组元素
             if [[ "$SHELL" == *"zsh" ]]; then
-                # zsh数组从1开始
-                selected_env="${envs_array[$choice]}"
+                selected_env="${env_targets[$choice]}"
+                selected_label="${env_labels[$choice]}"
             else
-                # bash数组从0开始
-                selected_env="${envs_array[$((choice - 1))]}"
+                selected_env="${env_targets[$((choice - 1))]}"
+                selected_label="${env_labels[$((choice - 1))]}"
             fi
-
-            print_info "Activating environment: $selected_env"
+            print_info "Activating environment: $selected_label"
             conda activate "$selected_env"
-            print_success "Environment activated: $selected_env"
+            print_success "Environment activated: $selected_label"
         else
             print_error "Invalid choice. Please enter a number between 1 and $count"
         fi
     else
-        conda activate "$1"
+        local resolved_target
+        resolved_target=$(_gcr_env_resolve_target "$1")
+        if [ -n "$resolved_target" ]; then
+            conda activate "$resolved_target"
+        else
+            print_error "Environment not found: $1"
+            return 1
+        fi
     fi
 }
 
 # list conda envs
-alias lenv='conda info -e'
+lenv() {
+    if ! _gcr_use_mamba_env; then
+        conda info -e
+        return 0
+    fi
+
+    local entries terminal_width env_name_width location_width
+    local env_name location target env_state
+
+    entries=$(_gcr_env_entries)
+    if [ -z "$entries" ]; then
+        print_warning "No conda environments found"
+        return 0
+    fi
+
+    print_section "Conda Environments" "cyan"
+    terminal_width=$(tput cols)
+    env_name_width=$((terminal_width * 30 / 100))
+    location_width=$((terminal_width * 60 / 100))
+
+    printf "  "
+    print_text "cyan" "$(printf "%-*s" "$env_name_width" "Environment")" "false"
+    print_text "green" "$(printf "%-*s" "$location_width" "Location")" "false"
+    print_text "yellow" "Status" "false"
+    printf "\n"
+
+    printf "  "
+    for ((i = 0; i < terminal_width - 4; i++)); do
+        printf "─"
+    done
+    printf "\n"
+
+    while IFS='|' read -r env_name location target env_state; do
+        printf "  "
+        if [[ "$env_state" == "active" ]]; then
+            print_text "cyan" "$(printf "%-*s" "$env_name_width" "$env_name")" "false"
+            print_text "white" "$(printf "%-*s" "$location_width" "$location")" "false"
+            print_text "green" "● Active" "false"
+        else
+            print_text "white" "$(printf "%-*s" "$env_name_width" "$env_name")" "false"
+            print_text "white" "$(printf "%-*s" "$location_width" "$location")" "false"
+            print_text "white" "○" "false"
+        fi
+        printf "\n"
+    done <<< "$entries"
+}
 
 # create conda env
 cenv(){
+    if ! _gcr_use_mamba_env; then
+        echo -e 'The name of the environment to create: \c'
+        read Env_name
+        conda env list
+        echo -e 'Copy from existing env (default no copy): \c'
+        read Source_Env_name
+        if [ "${Source_Env_name}" = "" ];then
+            echo -e 'Python version (default 3.7): \c'
+            read Py_version
+            if [ "${Py_version}" = "" ];then
+                echo -e "$ conda create --name ${Env_name} python=3.7 ipykernel -y"
+                conda create --name ${Env_name} python=3.7 ipykernel -y
+                echo -e "$ python -m ipykernel install --user --name ${Env_name}"
+                python -m ipykernel install --user --name ${Env_name}
+            else
+                echo -e "$ conda create --name ${Env_name} python=${Py_version} ipykernel -y"
+                conda create --name ${Env_name} python=${Py_version} ipykernel -y
+                echo -e "$ python -m ipykernel install --user --name ${Env_name}"
+                python -m ipykernel install --user --name ${Env_name}
+            fi
+        else
+            conda create --name ${Env_name} --clone ${Source_Env_name}
+        fi
+        return 0
+    fi
+
+    local pkg_mgr Env_name Source_Env_name Source_Env_target Created_Env_Target Py_version
+    pkg_mgr=$(_gcr_env_pkg_mgr)
+
     echo -e 'The name of the environment to create: \c'
     read Env_name
-    conda env list
+    if [ -z "${Env_name}" ]; then
+        print_error "Environment name cannot be empty."
+        return 1
+    fi
+
+    if _gcr_env_name_exists "${Env_name}"; then
+        print_error "Environment already exists: ${Env_name}. Please choose a different name."
+        return 1
+    fi
+
+    lenv
     echo -e 'Copy from existing env (default no copy): \c'
     read Source_Env_name
-    if [ "${Source_Env_name}" = "" ];then
-        echo -e 'Python version (default 3.7): \c'
+
+    if [ -z "${Source_Env_name}" ]; then
+        echo -e 'Python version (default 3.10): \c'
         read Py_version
-        if [ "${Py_version}" = "" ];then
-            echo -e "$ conda create --name ${Env_name} python=3.7 ipykernel -y"
-            conda create --name ${Env_name} python=3.7 ipykernel -y
-            echo -e "$ python -m ipykernel install --user --name ${Env_name}"
-            python -m ipykernel install --user --name ${Env_name}
-        else
-            echo -e "$ conda create --name ${Env_name} python=${Py_version} ipykernel -y"
-            conda create --name ${Env_name} python=${Py_version} ipykernel -y
-            echo -e "$ python -m ipykernel install --user --name ${Env_name}"
-            python -m ipykernel install --user --name ${Env_name}
+        if [ -z "${Py_version}" ]; then
+            Py_version="3.10"
         fi
+
+        echo -e "$ ${pkg_mgr} create --name ${Env_name} python=${Py_version} ipykernel -y"
+        "$pkg_mgr" create --name "${Env_name}" python="${Py_version}" ipykernel -y || return 1
+        Created_Env_Target=$(_gcr_env_resolve_target "${Env_name}")
+        if [ -z "${Created_Env_Target}" ]; then
+            print_error "Created environment could not be resolved: ${Env_name}"
+            return 1
+        fi
+        echo -e "$ conda run (${Created_Env_Target}) python -m ipykernel install --user --name ${Env_name} --display-name ${Env_name}"
+        _gcr_env_install_kernel "${Created_Env_Target}" "${Env_name}"
     else
-        conda create --name ${Env_name} --clone ${Source_Env_name}
+        Source_Env_target=$(_gcr_env_resolve_target "${Source_Env_name}")
+        if [ -z "${Source_Env_target}" ]; then
+            print_error "Source environment not found: ${Source_Env_name}"
+            return 1
+        fi
+
+        echo -e "$ ${pkg_mgr} create --name ${Env_name} --clone ${Source_Env_target} -y"
+        "$pkg_mgr" create --name "${Env_name}" --clone "${Source_Env_target}" -y || return 1
+        Created_Env_Target=$(_gcr_env_resolve_target "${Env_name}")
+        if [ -z "${Created_Env_Target}" ]; then
+            print_error "Created environment could not be resolved: ${Env_name}"
+            return 1
+        fi
+        echo -e "$ conda run (${Created_Env_Target}) python -m ipykernel install --user --name ${Env_name} --display-name ${Env_name}"
+        _gcr_env_install_kernel "${Created_Env_Target}" "${Env_name}"
     fi
 }
 
 # delete conda env
 denv(){
-    conda env list
+    if ! _gcr_use_mamba_env; then
+        conda env list
+        echo -e 'The name of the environment to delete: \c'
+        read Env_name
+        echo -e "Do you want to delete the environment: ${Env_name}? ([y]/n)? \c"
+        read yon
+        if [ "${yon}" = "y" ];then
+            echo -e "$ conda remove -n ${Env_name} --all"
+            conda remove -n ${Env_name} --all
+        else
+            echo -e "${Env_name} not deleted."
+        fi
+        return 0
+    fi
+
+    local pkg_mgr Env_name Env_target entries
+    local entry_name entry_location entry_target entry_state resolved_named_target
+    pkg_mgr=$(_gcr_env_pkg_mgr)
+
+    lenv
     echo -e 'The name of the environment to delete: \c'
     read Env_name
+    if [ -z "${Env_name}" ]; then
+        print_error "Environment name cannot be empty."
+        return 1
+    fi
+
+    Env_target=$(_gcr_env_resolve_target "${Env_name}")
+    if [ -z "${Env_target}" ]; then
+        entries=$(_gcr_env_entries)
+        while IFS='|' read -r entry_name entry_location entry_target entry_state; do
+            if [ "$entry_name" = "${Env_name}" ] || [ "$entry_location" = "${Env_name}" ]; then
+                Env_target="$entry_target"
+                break
+            fi
+        done <<< "$entries"
+        if [ -z "${Env_target}" ]; then
+            print_error "Environment not found: ${Env_name}"
+            return 1
+        fi
+    fi
+
     echo -e "Do you want to delete the environment: ${Env_name}? ([y]/n)? \c"
     read yon
-    if [ "${yon}" = "y" ];then
-        echo -e "$ conda remove -n ${Env_name} --all"
-        conda remove -n ${Env_name} --all
+    if [ -z "${yon}" ] || [ "${yon}" = "y" ];then
+        if [ "$Env_target" = "base" ] || [ "$Env_target" = "$(_gcr_conda_base)" ]; then
+            print_error "Refusing to delete the base environment."
+            return 1
+        fi
+
+        if [[ "${Env_target}" != /* ]]; then
+            resolved_named_target=$(_gcr_env_resolve_target "${Env_target}")
+            if [ -n "${resolved_named_target}" ]; then
+                Env_target="${resolved_named_target}"
+            fi
+        fi
+
+        if [[ "${Env_target}" == /* ]]; then
+            if [ "$pkg_mgr" = "mamba" ]; then
+                echo -e "$ mamba env remove --prefix ${Env_target} -y"
+                mamba env remove --prefix "${Env_target}" -y
+            else
+                echo -e "$ conda env remove --prefix ${Env_target} -y"
+                conda env remove --prefix "${Env_target}" -y
+            fi
+        else
+            echo -e "$ conda env remove --name ${Env_target} -y"
+            conda env remove --name "${Env_target}" -y
+        fi
     else
         echo -e "${Env_name} not deleted."
     fi

@@ -247,6 +247,10 @@ Users only need to memorize one-level functions to access all gcr functions!
 |           |              |             lenv              |        Show that the conda environment is installed        |     No      |                                                              |
 |           |              |             cenv              |               Create a new conda environment               |     No      |                                                              |
 |           |              |             denv              |            Delete an existing conda environment            |     No      |                                                              |
+
+Additional note: during installation, GCR can now ask whether to enable mamba-aware environment management.
+If enabled, `env/lenv/cenv/denv` will index both conda environments and common mamba environment directories, and will prefer mamba for path-based environment operations.
+If disabled, GCR keeps the legacy conda-only behavior.
 |           |              |                               |                                                            |             |                                                              |
 |           |    mygpu     |              gpu              |            View user usage of GPU in real time             |     No      |                 need to pip install gpustat                  |
 |           |              |            nvidia             |                View gpu usage in real time                 |     No      |                          nvidia-smi                          |
@@ -307,4 +311,3 @@ Users only need to memorize one-level functions to access all gcr functions!
 |           |              |        install_safe_rm        |                        safe delete                         |             |                         Recommend!!                          |
 |           |              |      install_discard_vim      |                discard vim and embrace code                |             |                         Recommend!!                          |
 |           |              |        install_joshuto        |                                                            |             |                                                              |
-

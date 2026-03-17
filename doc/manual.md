@@ -249,6 +249,10 @@ GCR基于oh-my-zsh实现，定制化了ohmyzsh的部分功能，包括终端显�
 |           |              |             lenv              |    显示已安装conda环境     | 不需要 |                                                              |
 |           |              |             cenv              |     创建新的conda环境      | 不需要 |                                                              |
 |           |              |             denv              |  删除现有的某个conda环境   | 不需要 |                                                              |
+
+补充说明：安装 GCR 时可以选择是否启用 mamba-aware 的环境管理逻辑。
+如果选择启用，`env/lenv/cenv/denv` 会同时索引 conda 与常见 mamba 环境目录，并优先使用 mamba 处理路径型环境。
+如果不启用，则沿用原有的 conda-only 规则。
 |           |              |                               |                            |        |                                                              |
 |           |    mygpu     |              gpu              | 实时查看GPU的用户使用情况  | 不需要 |                      需要pip安装gpustat                      |
 |           |              |            nvidia             |   实时查看GPU的使用情况    | 不需要 |                      实时查看nvidia-smi                      |
@@ -309,4 +313,3 @@ GCR基于oh-my-zsh实现，定制化了ohmyzsh的部分功能，包括终端显�
 |           |              |        install_safe_rm        |          安全删除          |        |                           推荐！！                           |
 |           |              |      install_discard_vim      |     丢弃vim，拥抱code      |        |                           推荐！！                           |
 |           |              |        install_joshuto        |     支持l查看文件系统      |        |                                                              |
-

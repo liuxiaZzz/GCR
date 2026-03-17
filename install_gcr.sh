@@ -28,6 +28,10 @@ print_text "white" "Plese select your OS: " "false"
 read install_gcr_os
 install_gcr_os=${install_gcr_os:-1}
 
+print_text "white" "Enable mamba-aware env management? ([y]/n): " "false"
+read install_gcr_use_mamba
+install_gcr_use_mamba=${install_gcr_use_mamba:-y}
+
 print_text "cyan" "Start copying configuration files..." "false"
 printf "\n"
 # mv to $HOME
@@ -108,6 +112,11 @@ fi
 echo '# [ Added By GCR ]' >> ~/.zshrc
 echo SHOW_GCR_INFO="false" >> ~/.zshrc
 echo CHECK_GCR_UPDATE="true" >> ~/.zshrc
+if [ "${install_gcr_use_mamba}" = "y" ]; then
+    echo GCR_USE_MAMBA_ENV="true" >> ~/.zshrc
+else
+    echo GCR_USE_MAMBA_ENV="false" >> ~/.zshrc
+fi
 echo 'source ~/.ohmyshell' >> ~/.zshrc
 echo '# [ Added By GCR ]' >> ~/.zshrc
 
